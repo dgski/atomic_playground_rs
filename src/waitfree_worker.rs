@@ -1,114 +1,137 @@
-use std::{borrow::{Borrow, BorrowMut}, mem, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, thread::sleep};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::waitfree_queue::*;
 
+/// Wrapper to send a raw pointer across threads.
+/// Safety: caller must ensure the pointed-to data lives long enough.
+struct SendPtr<T>(*const T);
+unsafe impl<T> Send for SendPtr<T> {}
+unsafe impl<T> Sync for SendPtr<T> {}
+
+impl<T> SendPtr<T> {
+    /// Safety: pointer must still be valid.
+    unsafe fn as_ref(&self) -> &T {
+        &*self.0
+    }
+}
+
+type TaskFn = Box<dyn FnOnce() + Send>;
+type TaskQueue = WaitFreeQueue<TaskFn, 1024>;
+
 pub struct WaitFreeWorker {
-    task_queue: Box<WaitFreeQueue<Box<dyn FnOnce()>, 1024>>,
-    callback_queue: Box<WaitFreeQueue<Box<dyn FnOnce()>, 1024>>,
+    task_queue: Box<TaskQueue>,
+    callback_queue: Box<TaskQueue>,
     running: Box<AtomicBool>,
-    thread: std::thread::JoinHandle<()>
+    thread: Option<std::thread::JoinHandle<()>>
 }
 
 impl WaitFreeWorker {
     /// Creates a new `WaitFreeWorker`.
     pub fn new() -> Self {
-        let mut running = Box::new(AtomicBool::new(true));
-        let mut running_sneaker = ThreadSneaker::new(&mut *running);
-        let mut task_queue = Box::new(WaitFreeQueue::<Box<dyn FnOnce()>, 1024>::new());
-        let mut task_queue_sneaker = ThreadSneaker::new(&mut task_queue);
-        let callback_queue = Box::new(WaitFreeQueue::<Box<dyn FnOnce()>, 1024>::new());
+        let running = Box::new(AtomicBool::new(true));
+        let task_queue = Box::new(TaskQueue::new());
+        let callback_queue = Box::new(TaskQueue::new());
+
+        // Safety: We use raw pointers to share the queue and running flag with the worker
+        // thread. The Drop impl ensures the thread is joined before these are deallocated.
+        let running_ptr = SendPtr(&*running as *const AtomicBool);
+        let task_queue_ptr = SendPtr(&*task_queue as *const TaskQueue);
+
         let thread = std::thread::spawn(move || {
-            let task_queue = task_queue_sneaker.get_item();
-            while running_sneaker.get_item().load(Ordering::Relaxed) {
-                let mut task = task_queue.try_read();
-                if task.is_none() {
-                    continue;
+            let task_reader = unsafe { task_queue_ptr.as_ref() }.reader();
+            let running = unsafe { running_ptr.as_ref() };
+
+            while running.load(Ordering::Relaxed) {
+                if let Some(task) = task_reader.try_read() {
+                    task();
                 }
-                let mut tmp : Box<dyn FnOnce()> = Box::new(|| {});
-                mem::swap(task.unwrap(), &mut tmp);
-                tmp();
+            }
+            // Drain remaining tasks before exiting
+            while let Some(task) = task_reader.try_read() {
+                task();
             }
         });
+
         WaitFreeWorker {
             task_queue,
             callback_queue,
             running,
-            thread
+            thread: Some(thread)
         }
     }
 
-    pub fn schedule_task<T: 'static>(&mut self, task: Box<dyn FnOnce() -> T>, callback: Box<dyn FnOnce(T)>) -> bool {
-        let mut callback_queue_sneaker = ThreadSneaker::new(&mut self.callback_queue);
-        let success = self.task_queue.try_write(Box::new(move || {
+    pub fn schedule_task<T: Send + 'static>(&self, task: Box<dyn FnOnce() -> T + Send>, callback: Box<dyn FnOnce(T) + Send>) -> bool {
+        // Safety: callback_queue pointer is valid because Drop joins the thread before deallocation.
+        let callback_queue_ptr = SendPtr(&*self.callback_queue as *const TaskQueue);
+
+        let task_writer = self.task_queue.writer();
+        task_writer.try_write(Box::new(move || {
             let result = task();
-            callback_queue_sneaker.get_item().try_write(Box::new(move || {
+            let callback_writer = unsafe { callback_queue_ptr.as_ref() }.writer();
+            let _ = callback_writer.try_write(Box::new(move || {
                 callback(result);
             }));
-        }));
-        success
+        }))
     }
 
-    pub fn run_callbacks(&mut self) {
-        let mut count = 0;
-        loop {
-            let mut callback_queue = self.callback_queue.try_read();
-            if callback_queue.is_none() {
-                return;
-            }
-            let mut tmp : Box<dyn FnOnce()> = Box::new(|| {});
-            mem::swap(callback_queue.unwrap(), &mut tmp);
-            tmp();
-            count += 1;
+    pub fn run_callbacks(&self) {
+        let callback_reader = self.callback_queue.reader();
+        while let Some(cb) = callback_reader.try_read() {
+            cb();
         }
     }
 }
 
 impl Drop for WaitFreeWorker {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
+        self.running.store(false, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("Worker thread panicked");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
-
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
 
     #[test]
     fn test_wait_free_worker() {
-        let mut worker = WaitFreeWorker::new();
-        println!("Worker created");
+        let worker = WaitFreeWorker::new();
+        let flag = Arc::new(AtomicUsize::new(0));
+        let flag_clone = flag.clone();
         worker.schedule_task(Box::new(move || {
-            println!("Hello, world!");
-        }), Box::new(move |_| {
-            println!("Callback!");
+            42
+        }), Box::new(move |val: i32| {
+            flag_clone.store(val as usize, Ordering::Relaxed);
         }));
-        // Sleep for a bit to allow the worker to run
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        worker.running.store(false, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        worker.run_callbacks();
+        assert_eq!(flag.load(Ordering::Relaxed), 42);
     }
 
     #[test]
+    #[ignore] // Long-running benchmark; run with `cargo test -- --ignored`
     fn benchmark_worker() {
-        let mut unoptimize = 0;
-        const ITERATIONS : u128 = 1000000;
+        let unoptimize = Arc::new(AtomicUsize::new(0));
+        const ITERATIONS: u128 = 1000000;
         let mut total_posting_nanoseconds = 0;
         let mut total_polling_nanoseconds = 0;
-        let mut worker = WaitFreeWorker::new();
+        let worker = WaitFreeWorker::new();
         for _ in 0..ITERATIONS {
             {
-                let mut unoptimize_sneaker = ThreadSneaker::new(&mut unoptimize);
+                let unopt = unoptimize.clone();
                 let t1 = std::time::Instant::now();
                 worker.schedule_task(Box::new(move || {
-                    // Create big vector to simulate work
                     let mut v = Vec::new();
                     for i in 0..1000000 {
                         v.push(i);
                     }
                     v
-                }), Box::new(move |v| {
-                    *(unoptimize_sneaker.get_item()) = v.len();
+                }), Box::new(move |v: Vec<i32>| {
+                    unopt.store(v.len(), Ordering::Relaxed);
                 }));
                 let t2 = std::time::Instant::now();
                 total_posting_nanoseconds += t2.duration_since(t1).as_nanos();
@@ -121,10 +144,10 @@ mod tests {
             }
         }
 
-        // Sleep for a bit to allow the worker to run
         std::thread::sleep(std::time::Duration::from_secs(10));
+        worker.run_callbacks();
 
-        println!("unoptimize: {}", unoptimize); // <- This is kinda unsafe as the other thread is still running and writing
+        println!("unoptimize: {}", unoptimize.load(Ordering::Relaxed));
         println!("average posting time: {} ns", total_posting_nanoseconds / ITERATIONS);
         println!("average polling time: {} ns", total_polling_nanoseconds / ITERATIONS);
     }
